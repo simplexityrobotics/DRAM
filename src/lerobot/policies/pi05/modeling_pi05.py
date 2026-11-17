@@ -18,6 +18,7 @@ import builtins
 import logging
 import math
 from collections import deque
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
@@ -305,6 +306,23 @@ def compute_layer_complete(inputs_embeds, attention_mask, position_ids, adarms_c
     return outputs_embeds
 
 
+@dataclass(frozen=True)
+class PI05InferenceContext:
+    """Read-only observation snapshot, NOT the recurrent memory matrices.
+
+    Tensor/cache contents must not be mutated by callers. A chunk holds this
+    snapshot even when a later observation replaces the policy's latest one.
+    Contexts are runtime objects; they are not saved in the model state_dict.
+    """
+
+    prefix_pad_masks: Tensor
+    prefix_past_key_values: object
+    memory_readouts: Tensor | list[Tensor] | None = None
+    num_memory_tokens: int = 0
+    observation_id: int = -1
+    episode_token: object | None = None
+
+
 class GemmaConfig:  # see openpi `gemma.py: Config`
     """Configuration for Gemma model variants."""
 
@@ -464,6 +482,7 @@ class PaliGemmaWithExpertModel(
         past_key_values: list[torch.FloatTensor] | None = None,
         inputs_embeds: list[torch.FloatTensor] | None = None,
         use_cache: bool | None = None,
+        output_hidden_states: bool = False,
         adarms_cond: list[torch.Tensor] | None = None,
     ):
         if adarms_cond is None:
@@ -475,8 +494,10 @@ class PaliGemmaWithExpertModel(
                 position_ids=position_ids,
                 past_key_values=past_key_values,
                 use_cache=use_cache,
+                output_hidden_states=output_hidden_states,
                 adarms_cond=adarms_cond[0] if adarms_cond is not None else None,
             )
+            prefix_hidden_states = prefix_output.hidden_states
             prefix_past_key_values = prefix_output.past_key_values
             prefix_output = prefix_output.last_hidden_state
             suffix_output = None
@@ -557,6 +578,8 @@ class PaliGemmaWithExpertModel(
             suffix_output = outputs_embeds[1]
             prefix_past_key_values = None
 
+        if output_hidden_states and inputs_embeds[1] is None:
+            return [prefix_output, suffix_output], prefix_past_key_values, prefix_hidden_states
         return [prefix_output, suffix_output], prefix_past_key_values
 
 
@@ -592,15 +615,25 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.time_mlp_in = nn.Linear(action_expert_config.width, action_expert_config.width)
         self.time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
 
+        # Keep adapter construction lazy so stock PI05 does not initialize DRAM.
+        self.external_memory = None
+        if config.external_storage is not None:
+            from .external_storage import make_external_memory
+
+            self.external_memory = make_external_memory(config, paligemma_config, action_expert_config)
+
         # Initialize gradient checkpointing flag
         self.gradient_checkpointing_enabled = False
 
         # Compile model if requested
-        if config.compile_model:
+        if config.compile_model and self.external_memory is None:
             torch.set_float32_matmul_precision("high")
             self.sample_actions = torch.compile(self.sample_actions, mode=config.compile_mode)
             # Also compile the main forward pass used during training
             self.forward = torch.compile(self.forward, mode=config.compile_mode)
+
+        if config.compile_model and self.external_memory is not None:
+            raise ValueError("DRAM inference currently uses eager execution; set compile_model=False.")
 
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
@@ -741,6 +774,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
     def forward(self, images, img_masks, tokens, masks, actions, noise, time) -> Tensor:
         """Do a full training forward pass and compute the loss."""
+        if self.config.external_storage is not None:
+            raise NotImplementedError("This release provides DRAM inference only.")
         time_expanded = time[:, None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
@@ -788,6 +823,118 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         return F.mse_loss(u_t, v_t, reduction="none")
 
+    @torch.no_grad()
+    def prepare_inference_context(self, images, img_masks, tokens, masks) -> PI05InferenceContext:
+        """Encode one new observation and advance memory exactly once.
+
+        Reads use the pre-write matrices. Only the post-write matrices are
+        carried to the next observation; raw readouts belong to this snapshot.
+        No memory K/V projection, append, or action denoising happens here.
+        Call serially, once per new observation, under a consistent AMP context.
+        """
+
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+
+        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
+        self.paligemma_with_expert.paligemma.model.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+
+        # Prefix-only prefill with KV cache. Per-layer memory banks also need
+        # every VLM layer's hidden states as their write input.
+        need_hiddens = self.external_memory is not None and self.external_memory.needs_prefix_hidden_states
+        fwd_out = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=True,
+            output_hidden_states=need_hiddens,
+        )
+        if need_hiddens:
+            (_, _), past_key_values, write_input = fwd_out
+            if hasattr(self.external_memory, "native_sources"):
+                write_input = self.external_memory.native_sources(
+                    write_input, self.paligemma_with_expert.paligemma.model.language_model.layers
+                )
+        else:
+            ([prefix_hidden, _], past_key_values) = fwd_out
+            write_input = prefix_hidden
+
+        mem_tokens = None
+        num_memory_tokens = 0
+        if self.external_memory is not None:
+            memory_states = self.external_memory.get_inference_states(tokens.shape[0], tokens.device)
+            mem_tokens, memory_states = self.external_memory.emit_and_write(
+                write_input,
+                key_padding_mask=~prefix_pad_masks,
+                states=memory_states,
+            )
+            self.external_memory.inference_states = memory_states
+            num_memory_tokens = self.external_memory.memory_slots
+
+        return PI05InferenceContext(
+            prefix_pad_masks=prefix_pad_masks,
+            prefix_past_key_values=past_key_values,
+            memory_readouts=mem_tokens,
+            num_memory_tokens=num_memory_tokens,
+        )
+
+    @torch.no_grad()
+    def sample_actions_from_context(
+        self, context: PI05InferenceContext, noise=None, num_steps=None, **kwargs
+    ):
+        """Denoise a reusable snapshot without advancing recurrent memory."""
+        prefix_pad_masks = context.prefix_pad_masks
+        past_key_values = context.prefix_past_key_values
+        num_memory_tokens = context.num_memory_tokens
+        if num_steps is None:
+            num_steps = self.config.num_inference_steps
+        if noise is None:
+            noise = self.sample_noise(
+                (prefix_pad_masks.shape[0], self.config.chunk_size, self.config.max_action_dim),
+                prefix_pad_masks.device,
+            )
+        if context.memory_readouts is not None:
+            if self.external_memory is None:
+                raise ValueError("A DRAM context requires an external-memory model.")
+            memory_kv = self.external_memory.project_memory_kv(
+                context.memory_readouts,
+                self.paligemma_with_expert.paligemma.model.language_model.rotary_emb,
+            )
+            past_key_values = clone_past_key_values(past_key_values)
+            past_key_values = self.external_memory.append_memory_kv(past_key_values, memory_kv)
+        dt = -1.0 / num_steps
+        x_t = noise
+        for step in range(num_steps):
+            time = 1.0 + step * dt
+            time_tensor = torch.tensor(time, dtype=torch.float32, device=noise.device).expand(noise.shape[0])
+
+            def denoise(input_x_t, current_timestep=time_tensor):
+                return self.denoise_step(
+                    prefix_pad_masks,
+                    past_key_values,
+                    input_x_t,
+                    current_timestep,
+                    num_memory_tokens=num_memory_tokens,
+                )
+
+            if self._rtc_enabled():
+                velocity = self.rtc_processor.denoise_step(
+                    x_t=x_t,
+                    prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+                    inference_delay=kwargs.get("inference_delay"),
+                    time=time,
+                    original_denoise_step_partial=denoise,
+                    execution_horizon=kwargs.get("execution_horizon"),
+                )
+            else:
+                velocity = denoise(x_t)
+            x_t = x_t + dt * velocity
+            if self.rtc_processor is not None and self.rtc_processor.is_debug_enabled():
+                self.rtc_processor.track(time=time, x_t=x_t, v_t=velocity)
+        return x_t
+
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
         self,
@@ -800,6 +947,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         **kwargs: Unpack[ActionSelectKwargs],
     ) -> Tensor:
         """Do a full inference forward and compute the action."""
+        if self.external_memory is not None:
+            context = self.prepare_inference_context(images, img_masks, tokens, masks)
+            return self.sample_actions_from_context(context, noise=noise, num_steps=num_steps, **kwargs)
         if num_steps is None:
             num_steps = self.config.num_inference_steps
 
@@ -874,6 +1024,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         past_key_values,
         x_t,
         timestep,
+        num_memory_tokens: int = 0,
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep."""
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, timestep)
@@ -884,7 +1035,17 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         prefix_pad_2d_masks = prefix_pad_masks[:, None, :].expand(batch_size, suffix_len, prefix_len)
         suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
-        full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
+        if num_memory_tokens:
+            memory_masks = torch.ones(
+                batch_size,
+                suffix_len,
+                num_memory_tokens,
+                dtype=torch.bool,
+                device=prefix_pad_masks.device,
+            )
+            full_att_2d_masks = torch.cat([prefix_pad_2d_masks, memory_masks, suffix_att_2d_masks], dim=2)
+        else:
+            full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
 
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
@@ -1005,6 +1166,8 @@ class PI05Policy(PreTrainedPolicy):
                 original_state_dict = load_file(resolved_file)
                 print("✓ Loaded state dict from model.safetensors")
             except Exception as e:
+                if config.external_storage is not None:
+                    raise RuntimeError("Could not load DRAM checkpoint weights.") from e
                 print(f"Could not load state dict from remote files: {e}")
                 print("Returning model without loading pretrained weights")
                 return model
@@ -1028,7 +1191,9 @@ class PI05Policy(PreTrainedPolicy):
                 print(f"Remapped {remap_count} state dict keys")
 
             # Load the remapped state dict into the model
-            missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=strict)
+            missing_keys, unexpected_keys = model.load_state_dict(
+                remapped_state_dict, strict=True if config.external_storage is not None else strict
+            )
 
             if missing_keys:
                 print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
@@ -1054,6 +1219,8 @@ class PI05Policy(PreTrainedPolicy):
                 print("All keys loaded successfully!")
 
         except Exception as e:
+            if config.external_storage is not None:
+                raise
             print(f"Warning: Could not load state dict: {e}")
 
         return model
@@ -1129,6 +1296,12 @@ class PI05Policy(PreTrainedPolicy):
         self._queues = {
             ACTION: deque(maxlen=self.config.n_action_steps),
         }
+
+        self._latest_inference_context = None
+        self._inference_observation_id = 0
+        self._inference_episode_token = object()
+        if self.config.external_storage is not None:
+            self.model.external_memory.reset_inference_states()
 
     def init_rtc_processor(self):
         """Initialize RTC processor if RTC is enabled in config."""
@@ -1217,6 +1390,28 @@ class PI05Policy(PreTrainedPolicy):
         actions = pad_vector(batch[ACTION], self.config.max_action_dim)
         return actions
 
+    def _prepare_inference_inputs(self, batch):
+        images, image_masks = self._preprocess_images(batch)
+        return images, image_masks, batch[OBS_LANGUAGE_TOKENS], batch[OBS_LANGUAGE_ATTENTION_MASK]
+
+    @torch.no_grad()
+    def update_observation(self, batch: dict[str, Tensor]) -> PI05InferenceContext:
+        """Process one NEW observation, carry memory matrices, and cache raw readouts.
+
+        Single writer only: no background threads/streams are managed here.
+        Repeated calls mean repeated observations, even for the same tensor.
+        """
+        self.eval()
+        context = self.model.prepare_inference_context(*self._prepare_inference_inputs(batch))
+        context = replace(
+            context,
+            observation_id=self._inference_observation_id,
+            episode_token=self._inference_episode_token,
+        )
+        self._inference_observation_id += 1
+        self._latest_inference_context = context
+        return context
+
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor]) -> Tensor:
         """Select a single action given environment observations."""
@@ -1225,6 +1420,12 @@ class PI05Policy(PreTrainedPolicy):
         )
 
         self.eval()
+        if self.config.external_storage is not None:
+            context = self.update_observation(batch)
+            if not self._action_queue:
+                actions = self.predict_action_chunk(context=context)[:, : self.config.n_action_steps]
+                self._action_queue.extend(actions.transpose(0, 1))
+            return self._action_queue.popleft()
 
         # Action queue logic for n_action_steps > 1
         if len(self._action_queue) == 0:
@@ -1235,9 +1436,28 @@ class PI05Policy(PreTrainedPolicy):
         return self._action_queue.popleft()
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
+    def predict_action_chunk(
+        self,
+        batch: dict[str, Tensor] | None = None,
+        *,
+        context: PI05InferenceContext | None = None,
+        **kwargs: Unpack[ActionSelectKwargs],
+    ) -> Tensor:
         """Predict a chunk of actions given environment observations."""
         self.eval()
+        if (batch is None) == (context is None):
+            raise ValueError("Provide exactly one of batch or context.")
+        if self.config.external_storage is not None or context is not None:
+            if batch is not None:
+                context = self.update_observation(batch)
+            if not isinstance(context, PI05InferenceContext):
+                raise TypeError("context must come from update_observation().")
+            if context.episode_token is not self._inference_episode_token:
+                raise ValueError("Context belongs to another policy or an episode before reset().")
+            if context.prefix_pad_masks.device != self.model.action_in_proj.weight.device:
+                raise ValueError("Context and model devices differ; reset after moving the policy.")
+            actions = self.model.sample_actions_from_context(context, **kwargs)
+            return actions[:, :, : self.config.output_features[ACTION].shape[0]]
 
         # Prepare inputs
         images, img_masks = self._preprocess_images(batch)
@@ -1261,6 +1481,8 @@ class PI05Policy(PreTrainedPolicy):
                 - "mean": Return scalar mean loss (default, backward compatible)
                 - "none": Return per-sample losses of shape (batch_size,) for RA-BC weighting
         """
+        if self.config.external_storage is not None:
+            raise NotImplementedError("This release provides DRAM inference only.")
         # Prepare inputs
         images, img_masks = self._preprocess_images(batch)
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]

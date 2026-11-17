@@ -21,6 +21,7 @@ from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
 from ..rtc.configuration_rtc import RTCConfig
+from .configuration_external_storage import ExternalStorageConfig, normalize_external_storage
 
 DEFAULT_IMAGE_SIZE = 224
 
@@ -77,6 +78,14 @@ class PI05Config(PreTrainedConfig):
         }
     )
 
+    # None preserves stock PI05. DRAM is an inference-only optional adapter.
+    external_storage: ExternalStorageConfig | None = None
+    external_storage_mode: str = "last_hidden"
+    unified_amp_for_storage: bool = False
+
+    # Inactive trained-RTC field retained for legacy checkpoint JSON.
+    rtc_training_max_delay: int = 0
+
     # Training settings
     gradient_checkpointing: bool = False  # Enable gradient checkpointing for memory optimization
     compile_model: bool = False  # Whether to use torch.compile for model optimization
@@ -120,6 +129,34 @@ class PI05Config(PreTrainedConfig):
 
         if self.dtype not in ["bfloat16", "float32"]:
             raise ValueError(f"Invalid dtype: {self.dtype}")
+
+        self.external_storage = normalize_external_storage(self.external_storage)
+        self.external_storage_mode = {"prefix_kv": "last_hidden", "per_layer_kv": "hidden_token"}.get(
+            self.external_storage_mode, self.external_storage_mode
+        )
+        if self.rtc_training_max_delay:
+            raise ValueError("Trained-RTC checkpoints are not supported by the DRAM inference release.")
+        storage = self.external_storage
+        if storage is not None:
+            if self.gradient_checkpointing:
+                raise ValueError("DRAM inference requires gradient_checkpointing=False.")
+            if self.n_obs_steps != 1:
+                raise ValueError("DRAM consumes one new observation per memory update.")
+            if self.external_storage_mode not in ("last_hidden", "hidden_token", "native_kv"):
+                raise ValueError(f"Unsupported DRAM source mode: {self.external_storage_mode!r}")
+            if storage.input_mode != "qkv_source" or storage.output_mode != "emit_slots":
+                raise ValueError("PI05 DRAM requires qkv_source inputs and emit_slots outputs.")
+            if storage.memory_slots is None:
+                raise ValueError("PI05 DRAM requires learned memory_slots.")
+            if any(
+                value is not None
+                for value in (
+                    storage.extra_token_dim,
+                    storage.num_token_groups,
+                    storage.memory_write_compress_queries,
+                )
+            ):
+                raise ValueError("PI05 DRAM does not use extra tokens, token groups or write pooling.")
 
     def validate_features(self) -> None:
         """Validate and set up input/output features."""

@@ -1,3 +1,13 @@
+# DRAM
+
+DRAM is a robotics inference project based on [Hugging Face LeRobot](https://github.com/huggingface/lerobot) v0.6.0. It extends PI0.5 with optional recurrent memory through `external_storage` and includes an RMBench policy server. The standard PI0.5 inference path is also supported.
+
+See the [DRAM inference guide](docs/DRAM_INFERENCE.md) for environment setup, checkpoint requirements and inference commands.
+
+## Upstream LeRobot
+
+The original LeRobot overview and documentation are retained below for reference.
+
 <p align="center">
   <img alt="LeRobot, Hugging Face Robotics Library" src="./media/readme/lerobot-logo-thumbnail.png" width="100%">
 </p>
